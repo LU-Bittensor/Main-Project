@@ -1,8 +1,0 @@
-export CONTRACT_ADDRESS=0xD9189FBBDd064F472eC23803ab0f16c3492ddae0
-export ACCESS_REGISTRY=0xD9189FBBDd064F472eC23803ab0f16c3492ddae0
-export REGISTRY_ADDRESS=0xD9189FBBDd064F472eC23803ab0f16c3492ddae0
-export EVM_RPC_URL=https://test.chain.opentensor.ai
-export RPC_URL=https://test.chain.opentensor.ai
-export EVM_CHAIN_ID=945
-export CHAIN_ID=945
-export EVM_START_BLOCK=8562011
