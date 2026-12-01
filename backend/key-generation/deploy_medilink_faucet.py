@@ -17,6 +17,7 @@ Merges FAUCET_ADDRESS into deployment.json when present; also writes faucet.depl
 
 from __future__ import annotations
 
+import binascii
 import json
 import os
 import sys
@@ -32,12 +33,31 @@ except ImportError:  # web3<7
 ROOT = Path(__file__).resolve().parent
 CONTRACTS = ROOT.parent / "contracts"
 SOL_PATH = CONTRACTS / "MediLinkFaucet.sol"
-OUT_PATH = ROOT / "faucet.deployment.json"
-REGISTRY_OUT = ROOT / "deployment.json"
+
+
+def _deployment_dir() -> Path:
+    raw = os.getenv("DEPLOYMENT_DIR", "").strip()
+    path = Path(raw).expanduser().resolve() if raw else ROOT
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
 
 RPC_URL = os.getenv("RPC_URL", "https://test.chain.opentensor.ai")
 CHAIN_ID = int(os.getenv("CHAIN_ID", "945"))
-OWNER_PRIVATE_KEY = os.getenv("OWNER_PRIVATE_KEY")
+
+
+def _normalize_private_key(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    key = raw.strip().strip('"').strip("'")
+    if not key:
+        return None
+    if not key.startswith(("0x", "0X")):
+        key = "0x" + key
+    return key
+
+
+OWNER_PRIVATE_KEY = _normalize_private_key(os.getenv("OWNER_PRIVATE_KEY"))
 SOLC_VERSION = os.getenv("SOLC_VERSION", "0.8.20")
 
 # Defaults: drip 0.01 ETH when balance < 0.005 ETH; 24h cooldown.
@@ -93,7 +113,14 @@ def deploy(bytecode: str, abi: list) -> dict:
         )
 
     w3 = get_w3()
-    account = w3.eth.account.from_key(OWNER_PRIVATE_KEY)
+    try:
+        account = w3.eth.account.from_key(OWNER_PRIVATE_KEY)
+    except (ValueError, binascii.Error) as error:
+        raise SystemExit(
+            "OWNER_PRIVATE_KEY is not a valid hex EVM private key "
+            "(need 0x + 64 hex digits). Mnemonics/SS58 coldkeys will not work.\n"
+            f"Parser error: {error}"
+        ) from error
     balance = w3.eth.get_balance(account.address)
     print(f"Deployer: {account.address}")
     print(f"Balance:  {w3.from_wei(balance, 'ether')} ETH/TAO-EVM")
@@ -108,11 +135,23 @@ def deploy(bytecode: str, abi: list) -> dict:
         )
 
     contract = w3.eth.contract(abi=abi, bytecode=bytecode)
-    tx = contract.constructor(DRIP_AMOUNT, MIN_BALANCE, COOLDOWN).build_transaction(
+    ctor = contract.constructor(DRIP_AMOUNT, MIN_BALANCE, COOLDOWN)
+    estimate = w3.eth.estimate_gas(
+        ctor.build_transaction(
+            {
+                "from": account.address,
+                "nonce": w3.eth.get_transaction_count(account.address),
+                "chainId": CHAIN_ID,
+            }
+        )
+    )
+    gas_limit = max(int(estimate * 1.25), estimate + 200_000)
+    print(f"Gas estimate: {estimate} → limit {gas_limit}")
+    tx = ctor.build_transaction(
         {
             "from": account.address,
             "nonce": w3.eth.get_transaction_count(account.address),
-            "gas": 1_500_000,
+            "gas": gas_limit,
             "gasPrice": w3.eth.gas_price,
             "chainId": CHAIN_ID,
         }
@@ -123,7 +162,13 @@ def deploy(bytecode: str, abi: list) -> dict:
     print(f"Submitted deploy tx: {tx_hash.hex()}")
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
     if receipt.status != 1:
-        raise RuntimeError(f"Deploy failed: status={receipt.status} tx={tx_hash.hex()}")
+        hint = ""
+        if receipt.gasUsed >= tx.get("gas", 0):
+            hint = " (likely out of gas — raise gas limit)"
+        raise RuntimeError(
+            f"Deploy failed: status={receipt.status} tx={tx_hash.hex()} "
+            f"gasUsed={receipt.gasUsed}{hint}"
+        )
 
     address = Web3.to_checksum_address(receipt.contractAddress)
     print(f"Deployed MediLinkFaucet at {address}")
@@ -141,25 +186,32 @@ def deploy(bytecode: str, abi: list) -> dict:
         "cooldown": COOLDOWN,
         "abi": abi,
     }
-    OUT_PATH.write_text(json.dumps(payload, indent=2))
-    print(f"Wrote {OUT_PATH}")
+    out_dir = _deployment_dir()
+    out_path = out_dir / "faucet.deployment.json"
+    registry_out = out_dir / "deployment.json"
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(f"Wrote {out_path}")
 
-    if REGISTRY_OUT.exists():
+    if registry_out.exists():
         try:
-            merged = json.loads(REGISTRY_OUT.read_text())
+            merged = json.loads(registry_out.read_text())
         except json.JSONDecodeError:
             merged = {}
         merged["faucet_address"] = address
         merged["faucet_abi"] = abi
-        REGISTRY_OUT.write_text(json.dumps(merged, indent=2))
-        print(f"Updated {REGISTRY_OUT} with faucet_address")
+        registry_out.write_text(json.dumps(merged, indent=2))
+        print(f"Updated {registry_out} with faucet_address")
 
-    exports_path = ROOT / "deployment.exports.sh"
+    exports_path = out_dir / "deployment.exports.sh"
     existing = exports_path.read_text() if exports_path.exists() else ""
-    lines = [ln for ln in existing.splitlines() if not ln.startswith("export FAUCET_ADDRESS=")]
+    lines = [
+        ln
+        for ln in existing.splitlines()
+        if not ln.startswith("export FAUCET_ADDRESS=")
+        and not ln.startswith("export FAUCET_OPERATOR_PRIVATE_KEY=")
+    ]
     lines.append(f"export FAUCET_ADDRESS={address}")
-    if "export FAUCET_OPERATOR_PRIVATE_KEY=" not in existing:
-        lines.append("# export FAUCET_OPERATOR_PRIVATE_KEY=...  # defaults to OWNER_PRIVATE_KEY")
+    lines.append('export FAUCET_OPERATOR_PRIVATE_KEY=${FAUCET_OPERATOR_PRIVATE_KEY:-$OWNER_PRIVATE_KEY}')
     exports_path.write_text("\n".join(lines).rstrip() + "\n")
     print(f"Updated {exports_path}")
     print()

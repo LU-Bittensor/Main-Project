@@ -3,9 +3,7 @@ from collections import Counter
 from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
-import sys
 from threading import BoundedSemaphore, Thread, RLock, Timer
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -13,9 +11,6 @@ import uuid
 
 from DHkey_share import decrypt_secret, encrypt_secret
 from epic_oauth import FHIR_BASE, EpicOAuthError
-
-# Share the same fetcher/normalizer used by the verified three-patient CLI runs.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'subnet-template'))
 import epic_sandbox_live as live
 import epic_fhir_ingest as ingest
 import epic_fhir_reconcile as reconcile

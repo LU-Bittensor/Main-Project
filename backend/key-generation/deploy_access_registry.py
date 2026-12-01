@@ -8,13 +8,14 @@ Usage:
     export OWNER_PRIVATE_KEY=0x...   # funded H160 key on that chain
     python deploy_access_registry.py
 
-Outputs:
+Outputs (under DEPLOYMENT_DIR, default: this directory):
     deployment.json   — address, chain_id, rpc, abi, tx hash
     deployment.exports.sh — shell exports for CONTRACT_ADDRESS / ACCESS_REGISTRY
 """
 
 from __future__ import annotations
 
+import binascii
 import json
 import os
 import sys
@@ -30,11 +31,31 @@ except ImportError:  # web3<7
 ROOT = Path(__file__).resolve().parent
 CONTRACTS = ROOT.parent / "contracts"
 SOL_PATH = CONTRACTS / "AccessRegistry.sol"
-OUT_PATH = ROOT / "deployment.json"
+
+
+def _deployment_dir() -> Path:
+    raw = os.getenv("DEPLOYMENT_DIR", "").strip()
+    path = Path(raw).expanduser().resolve() if raw else ROOT
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
 
 RPC_URL = os.getenv("RPC_URL", "https://test.chain.opentensor.ai")
 CHAIN_ID = int(os.getenv("CHAIN_ID", "945"))
-OWNER_PRIVATE_KEY = os.getenv("OWNER_PRIVATE_KEY")
+
+
+def _normalize_private_key(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    key = raw.strip().strip('"').strip("'")
+    if not key:
+        return None
+    if not key.startswith(("0x", "0X")):
+        key = "0x" + key
+    return key
+
+
+OWNER_PRIVATE_KEY = _normalize_private_key(os.getenv("OWNER_PRIVATE_KEY"))
 SOLC_VERSION = os.getenv("SOLC_VERSION", "0.8.20")
 
 
@@ -87,7 +108,14 @@ def deploy(bytecode: str, abi: list, *, deployed_bytecode: str = "") -> dict:
         )
 
     w3 = get_w3()
-    account = w3.eth.account.from_key(OWNER_PRIVATE_KEY)
+    try:
+        account = w3.eth.account.from_key(OWNER_PRIVATE_KEY)
+    except (ValueError, binascii.Error) as error:
+        raise SystemExit(
+            "OWNER_PRIVATE_KEY is not a valid hex EVM private key "
+            "(need 0x + 64 hex digits). Mnemonics/SS58 coldkeys will not work.\n"
+            f"Parser error: {error}"
+        ) from error
     balance = w3.eth.get_balance(account.address)
     print(f"Deployer: {account.address}")
     print(f"Balance:  {w3.from_wei(balance, 'ether')} ETH/TAO-EVM")
@@ -101,12 +129,25 @@ def deploy(bytecode: str, abi: list, *, deployed_bytecode: str = "") -> dict:
         )
 
     contract = w3.eth.contract(abi=abi, bytecode=bytecode)
-    # AccessRegistry has an empty constructor
-    tx = contract.constructor().build_transaction(
+    # AccessRegistry has an empty constructor. Large DH_P constant makes creation
+    # ~3M gas on Subtensor EVM — hardcoded 2.5M OOGs (see failed 0x8a94c1f0...).
+    ctor = contract.constructor()
+    estimate = w3.eth.estimate_gas(
+        ctor.build_transaction(
+            {
+                "from": account.address,
+                "nonce": w3.eth.get_transaction_count(account.address),
+                "chainId": CHAIN_ID,
+            }
+        )
+    )
+    gas_limit = max(int(estimate * 1.25), estimate + 200_000)
+    print(f"Gas estimate: {estimate} → limit {gas_limit}")
+    tx = ctor.build_transaction(
         {
             "from": account.address,
             "nonce": w3.eth.get_transaction_count(account.address),
-            "gas": 2_500_000,
+            "gas": gas_limit,
             "gasPrice": w3.eth.gas_price,
             "chainId": CHAIN_ID,
         }
@@ -117,7 +158,13 @@ def deploy(bytecode: str, abi: list, *, deployed_bytecode: str = "") -> dict:
     print(f"Submitted deploy tx: {tx_hash.hex()}")
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
     if receipt.status != 1:
-        raise RuntimeError(f"Deploy failed: status={receipt.status} tx={tx_hash.hex()}")
+        hint = ""
+        if receipt.gasUsed >= tx.get("gas", 0):
+            hint = " (likely out of gas — raise gas limit)"
+        raise RuntimeError(
+            f"Deploy failed: status={receipt.status} tx={tx_hash.hex()} "
+            f"gasUsed={receipt.gasUsed}{hint}"
+        )
 
     address = receipt.contractAddress
     print(f"Deployed AccessRegistry at {address}")
@@ -136,22 +183,25 @@ def deploy(bytecode: str, abi: list, *, deployed_bytecode: str = "") -> dict:
         payload["deployedBytecode"] = (
             deployed_bytecode if deployed_bytecode.startswith("0x") else "0x" + deployed_bytecode
         )
+    out_dir = _deployment_dir()
+    out_path = out_dir / "deployment.json"
     # Preserve faucet fields if a previous faucet deploy wrote them.
-    if OUT_PATH.exists():
+    if out_path.exists():
         try:
-            previous = json.loads(OUT_PATH.read_text())
+            previous = json.loads(out_path.read_text())
             for key in ("faucet_address", "faucet_abi"):
                 if key in previous:
                     payload[key] = previous[key]
         except json.JSONDecodeError:
             pass
-    OUT_PATH.write_text(json.dumps(payload, indent=2))
-    exports_path = ROOT / "deployment.exports.sh"
+    out_path.write_text(json.dumps(payload, indent=2))
+    exports_path = out_dir / "deployment.exports.sh"
     exports_path.write_text(
         "\n".join(
             [
                 f"export CONTRACT_ADDRESS={payload['address']}",
                 f"export ACCESS_REGISTRY={payload['address']}",
+                f"export REGISTRY_ADDRESS={payload['address']}",
                 f"export EVM_RPC_URL={RPC_URL}",
                 f"export RPC_URL={RPC_URL}",
                 f"export EVM_CHAIN_ID={CHAIN_ID}",
@@ -162,8 +212,8 @@ def deploy(bytecode: str, abi: list, *, deployed_bytecode: str = "") -> dict:
         )
     )
 
-    print(f"Wrote {OUT_PATH}")
-    print(f"Wrote {exports_path} (run: source deployment.exports.sh)")
+    print(f"Wrote {out_path}")
+    print(f"Wrote {exports_path} (run: source {exports_path})")
     print()
     print("# Shell exports for client + validator:")
     print(f"export CONTRACT_ADDRESS={payload['address']}")

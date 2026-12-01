@@ -17,6 +17,7 @@ testContractDeployment/cache/
 deployment.json
 deployment.exports.sh
 faucet.deployment.json
+deployments/
 
 artifacts/
 cache/

@@ -50,13 +50,25 @@ export EVM_CHAIN_ID="$CHAIN_ID"
 export OWNER_PRIVATE_KEY="0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 export FAUCET_OPERATOR_PRIVATE_KEY="${FAUCET_OPERATOR_PRIVATE_KEY:-$OWNER_PRIVATE_KEY}"
 export FUND_LOCAL_WALLETS="${FUND_LOCAL_WALLETS:-1}"
-# Optional: pick up a prior local faucet deploy for grant_api.
-if [ -f "$API_DIR/faucet.deployment.json" ] && [ -z "${FAUCET_ADDRESS:-}" ]; then
-  FAUCET_ADDRESS="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "$API_DIR/faucet.deployment.json")"
+# Optional: pick up a prior Hardhat deploy (isolated from testnet artifacts).
+HARDHAT_DEPLOY_DIR="$API_DIR/deployments/hardhat"
+if [ -f "$HARDHAT_DEPLOY_DIR/deployment.exports.sh" ]; then
+  # shellcheck disable=SC1091
+  source "$HARDHAT_DEPLOY_DIR/deployment.exports.sh"
+  # Re-force Hardhat after sourcing exports.
+  export RPC_URL="http://127.0.0.1:8545"
+  export EVM_RPC_URL="$RPC_URL"
+  export CHAIN_ID="31337"
+  export EVM_CHAIN_ID="$CHAIN_ID"
+  export OWNER_PRIVATE_KEY="0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+  export FAUCET_OPERATOR_PRIVATE_KEY="$OWNER_PRIVATE_KEY"
+fi
+if [ -f "$HARDHAT_DEPLOY_DIR/faucet.deployment.json" ] && [ -z "${FAUCET_ADDRESS:-}" ]; then
+  FAUCET_ADDRESS="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "$HARDHAT_DEPLOY_DIR/faucet.deployment.json")"
   export FAUCET_ADDRESS
 fi
-if [ -f "$API_DIR/deployment.json" ] && [ -z "${ACCESS_REGISTRY:-}" ]; then
-  ACCESS_REGISTRY="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "$API_DIR/deployment.json")"
+if [ -f "$HARDHAT_DEPLOY_DIR/deployment.json" ] && [ -z "${ACCESS_REGISTRY:-}" ]; then
+  ACCESS_REGISTRY="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "$HARDHAT_DEPLOY_DIR/deployment.json")"
   export ACCESS_REGISTRY
 fi
 if [ -n "${ACCESS_REGISTRY:-}" ]; then
@@ -70,6 +82,7 @@ echo "  CHAIN_ID=$CHAIN_ID"
 echo "  OWNER_PRIVATE_KEY=<Hardhat account #0>"
 echo "  FAUCET_ADDRESS=${FAUCET_ADDRESS:-<unset — run ./key-generation/deploy_evm_contracts.sh hardhat>}"
 echo "  ACCESS_REGISTRY=${ACCESS_REGISTRY:-<unset — run ./key-generation/deploy_evm_contracts.sh hardhat>}"
+echo "  DEPLOY_DIR=$HARDHAT_DEPLOY_DIR"
 
 probe() {
   "$PYTHON" - "$1" <<'PY'

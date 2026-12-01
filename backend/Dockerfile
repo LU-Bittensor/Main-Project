@@ -1,4 +1,4 @@
-# Build context: Main-Project (includes the Epic modules outside backend/).
+# Build context: Main-Project root. Epic modules live under backend/key-generation/.
 # Compile from tracked sources; generated artifacts are not checked into Git.
 FROM node:22-bookworm-slim AS contracts
 WORKDIR /chain
@@ -24,8 +24,6 @@ RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels \
 WORKDIR /app/backend/key-generation
 COPY backend/key-generation/*.py ./
 COPY --from=contracts /chain/artifacts/contracts/ ./testContractDeployment/artifacts/contracts/
-COPY subnet-template/epic_*.py /app/subnet-template/
-COPY subnet-template/ehr_storage.py /app/subnet-template/
 USER medilink
 EXPOSE 8080
 # One process: pending Epic handoffs and vault URL tokens are process-local.

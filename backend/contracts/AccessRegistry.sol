@@ -2,15 +2,16 @@
 pragma solidity ^0.8.20;
 
 /**
- * AccessRegistry (multi-grantee)
- * ==============================
+ * AccessRegistry (multi-grantee ACL)
+ * ==================================
  * One contract for many EHR resources. Validators poll ONE address.
  *
  * - registerResource: metadata only (dataHash / dataCid); one resourceId = one record
- * - grantAccess / revokeAccess: per-(resourceId, grantee) commitment = keccak256(sharedSecret)
- * - requestChallenge / verifyAccess: prove knowledge of THAT grantee's secret
+ * - grantAccess: store opaque ACL commitment for (resourceId, grantee)
+ * - requestChallenge + tryAccess: every access attempt emits AccessGranted or AccessDenied
  *
- * Off-chain: X25519 DH per owner–grantee pair; DEK wraps live on Hippius sidecars.
+ * Document encryption is off-chain (client X25519 key-wrap of AES key K).
+ * The commitment is an opaque bytes32; the contract does not interpret how it was derived.
  */
 contract AccessRegistry {
     struct Resource {
@@ -21,7 +22,7 @@ contract AccessRegistry {
     }
 
     mapping(bytes32 => Resource) public resources;
-    // resourceId => grantee => keccak256(sharedSecret)
+    // resourceId => grantee => keccak256(...) ACL commitment (not a document key)
     mapping(bytes32 => mapping(address => bytes32)) public commitments;
 
     mapping(bytes32 => mapping(address => bytes32)) private pendingChallenge;
@@ -100,7 +101,8 @@ contract AccessRegistry {
     }
 
     /**
-     * Owner authorizes grantee with keccak256(sharedSecret) from off-chain DH.
+     * Owner authorizes grantee with an opaque ACL commitment.
+     * Document keys stay off-chain (X25519 wrap); this only gates access.
      */
     function grantAccess(
         bytes32 resourceId,
@@ -111,6 +113,7 @@ contract AccessRegistry {
         require(commitment != bytes32(0), "Empty commitment");
 
         commitments[resourceId][grantee] = commitment;
+
         emit AccessGrantSet(resourceId, grantee, resources[resourceId].dataHash);
     }
 
@@ -122,9 +125,12 @@ contract AccessRegistry {
         emit AccessRevoked(resourceId, grantee);
     }
 
+    /**
+     * Anyone may request a challenge for an existing resource.
+     * Unauthorized callers still proceed to tryAccess → AccessDenied (auditable attempt).
+     */
     function requestChallenge(bytes32 resourceId) external returns (bytes32 nonce) {
         require(resources[resourceId].exists, "Unknown resource");
-        require(commitments[resourceId][msg.sender] != bytes32(0), "Not granted");
 
         nonce = keccak256(
             abi.encodePacked(
@@ -148,21 +154,31 @@ contract AccessRegistry {
     }
 
     /**
-     * response = keccak256(abi.encodePacked(commitment, nonce))
-     * commitment = keccak256(sharedSecret) for THIS msg.sender grantee.
+     * Complete an access attempt. Always emits AccessGranted or AccessDenied
+     * (does not revert on missing grant / bad proof / missing challenge).
+     * response = keccak256(abi.encodePacked(commitment, nonce)) when the caller is granted.
      */
-    function verifyAccess(bytes32 resourceId, bytes32 response) external returns (bool granted) {
-        require(resources[resourceId].exists, "Unknown resource");
+    function tryAccess(bytes32 resourceId, bytes32 response) public returns (bool granted) {
+        if (!resources[resourceId].exists) {
+            emit AccessDenied(resourceId, msg.sender, block.timestamp);
+            return false;
+        }
 
         bytes32 nonce = pendingChallenge[resourceId][msg.sender];
-        require(nonce != bytes32(0), "No pending challenge");
-        require(block.timestamp <= challengeExpiry[resourceId][msg.sender], "Challenge expired");
-
-        bytes32 commitment = commitments[resourceId][msg.sender];
-        require(commitment != bytes32(0), "Not granted");
-
+        uint256 expiry = challengeExpiry[resourceId][msg.sender];
         delete pendingChallenge[resourceId][msg.sender];
         delete challengeExpiry[resourceId][msg.sender];
+
+        if (nonce == bytes32(0) || block.timestamp > expiry) {
+            emit AccessDenied(resourceId, msg.sender, block.timestamp);
+            return false;
+        }
+
+        bytes32 commitment = commitments[resourceId][msg.sender];
+        if (commitment == bytes32(0)) {
+            emit AccessDenied(resourceId, msg.sender, block.timestamp);
+            return false;
+        }
 
         bytes32 expected = keccak256(abi.encodePacked(commitment, nonce));
         granted = (response == expected);
@@ -177,6 +193,11 @@ contract AccessRegistry {
         } else {
             emit AccessDenied(resourceId, msg.sender, block.timestamp);
         }
+    }
+
+    /// @dev Back-compat alias for tryAccess (same soft-fail semantics).
+    function verifyAccess(bytes32 resourceId, bytes32 response) external returns (bool granted) {
+        return tryAccess(resourceId, response);
     }
 
     function hasPendingChallenge(bytes32 resourceId, address user) external view returns (bool) {

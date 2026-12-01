@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +24,20 @@ except ImportError:  # web3<7
     from web3.middleware import geth_poa_middleware as ExtraDataToPOAMiddleware  # type: ignore
 
 ROOT = Path(__file__).resolve().parent
-# Deploy artifacts live next to the API; Solidity source is under backend/contracts/.
-DEPLOY_SEARCH_PATHS = (
-    ROOT / "faucet.deployment.json",
-    ROOT / "deployment.json",
+# Prefer DEPLOYMENT_DIR (set by deploy/load scripts), then profile dirs, then legacy root.
+_DEPLOY_DIR = Path(os.getenv("DEPLOYMENT_DIR", "")).expanduser() if os.getenv("DEPLOYMENT_DIR") else None
+DEPLOY_SEARCH_PATHS = tuple(
+    path
+    for path in (
+        *([_DEPLOY_DIR / "faucet.deployment.json", _DEPLOY_DIR / "deployment.json"] if _DEPLOY_DIR else []),
+        ROOT / "deployments" / "testnet" / "faucet.deployment.json",
+        ROOT / "deployments" / "testnet" / "deployment.json",
+        ROOT / "deployments" / "hardhat" / "faucet.deployment.json",
+        ROOT / "deployments" / "hardhat" / "deployment.json",
+        ROOT / "faucet.deployment.json",
+        ROOT / "deployment.json",
+    )
+    if path is not None
 )
 
 RPC_URL = os.getenv("RPC_URL", "http://127.0.0.1:8545")
@@ -98,12 +109,21 @@ def _load_abi() -> list:
 
 
 def get_w3() -> Web3:
-    w3 = Web3(Web3.HTTPProvider(RPC_URL))
-    if CHAIN_ID in (945, 964) and ExtraDataToPOAMiddleware is not None:
-        w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-    if not w3.is_connected():
-        raise ConnectionError(f"Cannot connect to EVM RPC {RPC_URL}")
-    return w3
+    """Build a Web3 client; retry briefly so public Subtensor RPC 429s do not fail faucet ensure."""
+    last_error: Exception | None = None
+    for attempt in range(6):
+        w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 30}))
+        if CHAIN_ID in (945, 964) and ExtraDataToPOAMiddleware is not None:
+            w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+        try:
+            # Prefer an explicit eth_blockNumber over is_connected(): the latter
+            # returns False on any HTTP 429 and surfaces as a hard ConnectionError.
+            _ = w3.eth.block_number
+            return w3
+        except Exception as exc:
+            last_error = exc
+            time.sleep(min(20.0, 0.75 * (2**attempt)))
+    raise ConnectionError(f"Cannot connect to EVM RPC {RPC_URL}") from last_error
 
 
 def resolve_faucet_address() -> str:

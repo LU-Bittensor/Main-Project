@@ -31,11 +31,12 @@ from DHkey_share import (
     decrypt_secret,
     derive_shared_secret,
     encrypt_secret,
+    ensure_hippius_bucket,
     generate_key_pair,
-    generate_presigned_put_url,
-    generate_presigned_url,
     hippius_configured,
+    hippius_get_object,
     hippius_object_exists,
+    hippius_put_object,
 )
 
 try:
@@ -395,8 +396,15 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         me = db().execute("SELECT * FROM users WHERE id=?", (g.uid,)).fetchone()
         if not me:
             return []
+        try:
+            shares = chain.wallet_shares(address, me["wallet"])
+        except Exception as exc:
+            # Subtensor public RPC denies eth_getLogs and can flake with HTTPError.
+            # Never take down SQLite-backed grant listings because of history scan.
+            app.logger.warning("wallet_shares unavailable: %s", type(exc).__name__)
+            return []
         result = []
-        for share in chain.wallet_shares(address, me["wallet"]):
+        for share in shares:
             owner = db().execute("SELECT * FROM users WHERE lower(wallet)=lower(?)", (share['owner_wallet'],)).fetchone()
             peer = db().execute("SELECT * FROM users WHERE lower(wallet)=lower(?)", (share['recipient_wallet'],)).fetchone()
             if not owner or not peer or g.uid not in (owner['id'], peer['id']):
@@ -542,43 +550,84 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         if not owner or not hasattr(chain, 'wallet_resource'):
             return False
         # A grant on a resource claimed by an unrelated wallet is insufficient.
-        # RPC failure propagates as 503; never release content or envelopes.
+        # RPC transport failures raise; callers decide fail-closed vs dual-write soft-allow.
         return bool(chain.wallet_resource(address, record_id, owner['wallet'], user['wallet']))
 
     def recipient_can_view_record(record_id: str, recipient_id: str) -> bool:
+        """Authorize envelope/document reads. Never soft-allow on RPC failure.
+
+        Vault client_chain grants use live hasGrant (not custodial DH /access).
+        Classical API grants still run /access. Any RPC transport error is 503.
+        """
         permitted = recipient_has_api_grant(record_id, recipient_id)
-        if permitted:
+        if permitted and permitted["status"] == "active" and not is_client_chain_grant(permitted):
             try:
-                access(permitted['id'])
+                access(permitted["id"])
                 return True
             except APIError:
                 pass
-        return recipient_has_on_chain_grant(record_id, recipient_id)
+        try:
+            return recipient_has_on_chain_grant(record_id, recipient_id)
+        except (requests.RequestException, TimeoutError, OSError) as exc:
+            app.logger.warning(
+                "on-chain grant check unavailable for %s: %s",
+                record_id,
+                type(exc).__name__,
+            )
+            raise APIError(
+                "Access registry temporarily unavailable. Retry shortly.",
+                503,
+            ) from exc
 
     def reconcile(row):
         if row["status"] == "revoking":
             return reconcile_revocation(row)
         if not chain or row["status"] not in ("pending", "active"):
             return row
+        # Vault dual-write grants: trust SQLite on list; live hasGrant runs on open.
+        # Avoid eth_call storms that 429 the public RPC and stall record/grant loads.
+        if row["status"] == "active" and is_client_chain_grant(row):
+            return row
         resource, wallet = pair(row)
-        if row["status"] == "active":
-            if not chain.has_grant(row["contract_address"], resource, wallet):
-                return update(row["id"], status="revoked", registry_revoked=1, error=None)
-            # Vault interim commitments are not DH-derived; only require live hasGrant.
-            if not is_client_chain_grant(row) and not chain.matches(
-                row["contract_address"], resource, wallet, secret_for(row)
-            ):
-                return update(row["id"], status="failed", error="Registry commitment changed. Revoke before sharing again.")
-        elif row["register_tx"]:
-            receipt = chain.receipt(row["register_tx"])
-            if receipt is None:
-                return row
-            if receipt["status"] != 1:
-                return update(row["id"], status="failed", error="Grant transaction reverted.")
-            if not chain.matches(row["contract_address"], resource, wallet, secret_for(row)):
-                return update(row["id"], status="failed", error="Registry no longer matches this grant.")
-            return update(row["id"], status="active", error=None)
+        try:
+            if row["status"] == "active":
+                if not chain.has_grant(row["contract_address"], resource, wallet):
+                    return update(row["id"], status="revoked", registry_revoked=1, error=None)
+                if not chain.matches(
+                    row["contract_address"], resource, wallet, secret_for(row)
+                ):
+                    return update(row["id"], status="failed", error="Registry commitment changed. Revoke before sharing again.")
+            elif row["register_tx"]:
+                receipt = chain.receipt(row["register_tx"])
+                if receipt is None:
+                    return row
+                if receipt["status"] != 1:
+                    return update(row["id"], status="failed", error="Grant transaction reverted.")
+                if not chain.matches(row["contract_address"], resource, wallet, secret_for(row)):
+                    return update(row["id"], status="failed", error="Registry no longer matches this grant.")
+                return update(row["id"], status="active", error=None)
+        except (requests.RequestException, TimeoutError, OSError) as exc:
+            # Public Subtensor RPC flakes (HTTPError/ConnectionError) must not
+            # 503 the ledger or mark grants revoked without a definitive eth_call.
+            app.logger.warning("reconcile RPC unavailable: %s", type(exc).__name__)
+            return row
         return row
+
+    def serialize_grant(row):
+        """Serialize after reconcile; never fail the whole ledger on one bad row."""
+        try:
+            return serialize(reconcile(row))
+        except Exception as exc:
+            app.logger.warning("serialize_grant failed: %s", type(exc).__name__)
+            item = {key: row[key] for key in (
+                "id", "owner_id", "recipient_id", "scope", "status", "tx_hash", "error",
+                "record_name", "contract_address", "deploy_tx", "resource_tx", "register_tx", "revoke_tx")}
+            item["resource_id"] = "0x" + row["identifier"]
+            item["registry_revoked"] = bool(row["registry_revoked"])
+            item["record_ids"] = json.loads(row["records"])
+            item["chain_enabled"] = chain is not None
+            item["document"] = None
+            return item
 
     def reconcile_revocation(row):
         try:
@@ -599,8 +648,11 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             if row["revoke_tx"]:
                 row = update(row["id"], revoke_tx=None)
             return update(row["id"], error="API access blocked. Retry registry revocation.")
+        except (requests.RequestException, TimeoutError, OSError) as error:
+            app.logger.warning("Revocation confirmation interrupted: %s", type(error).__name__)
+            return row
         except Exception as error:
-            app.logger.error("Revocation confirmation interrupted: %s", type(error).__name__)
+            app.logger.warning("Revocation confirmation interrupted: %s", type(error).__name__)
             return update(row["id"], error="API access blocked. Could not confirm revocation; refresh or retry.")
 
     def advance_revocation(row):
@@ -667,14 +719,24 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 faucet_ok = True
         except Exception:
             faucet_ok = False
+        client_encryption = bool(
+            getattr(documents, "supports_client_encryption", False)
+        )
         return jsonify(
             mode="local-demo" if dev else "supabase",
             chain=chain is not None,
             faucet=faucet_ok,
-            protocol="dh-registry-v1",
+            protocol="access-registry-v1",
             registry_address=registry_address_for_checks() if chain else setting("registry_address"),
             document_uploads_configured=uploads_configured,
             document_storage_backend="demo" if dev else storage_backend,
+            client_encryption=client_encryption,
+            vault_backend=(
+                "hippius"
+                if (os.getenv("VAULT_STORAGE_BACKEND") or "local").strip().lower() == "hippius"
+                and hippius_configured()
+                else "local"
+            ),
         )
 
     @app.post("/api/registry/resolve")
@@ -888,8 +950,54 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         try:
             result = faucet_client.ensure_funded(row["wallet"])
         except Exception as exc:
+            # Surface a stable message the UI can soft-skip on public RPC flakes.
             raise APIError(f"Could not fund wallet: {exc}", 503) from exc
         return jsonify(result)
+
+    @app.post("/api/evm/rpc")
+    def evm_rpc_proxy():
+        """Authenticated JSON-RPC proxy so the browser does not hit public Subtensor RPC
+        (CORS + 429 → viem 'Failed to fetch'). Retries rate limits server-side.
+        """
+        rpc = os.getenv("RPC_URL")
+        if not rpc:
+            raise APIError("EVM RPC is not configured on the API", 503)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) and not isinstance(payload, list):
+            raise APIError("Expected a JSON-RPC object or batch array", 400)
+        methods = []
+        if isinstance(payload, dict):
+            methods = [payload.get("method")]
+        else:
+            methods = [item.get("method") for item in payload if isinstance(item, dict)]
+        if not methods or any(
+            not isinstance(method, str) or not method.startswith("eth_") for method in methods
+        ):
+            raise APIError("Only eth_* JSON-RPC methods are allowed", 400)
+        last_error: Exception | None = None
+        for attempt in range(8):
+            try:
+                upstream = requests.post(rpc, json=payload, timeout=45)
+                if upstream.status_code == 429:
+                    delay = min(30.0, 0.8 * (2**attempt))
+                    app.logger.warning("evm rpc proxy 429; retry in %.1fs", delay)
+                    time.sleep(delay)
+                    continue
+                upstream.raise_for_status()
+                return Response(
+                    upstream.content,
+                    status=200,
+                    content_type=upstream.headers.get("Content-Type", "application/json"),
+                )
+            except requests.RequestException as exc:
+                last_error = exc
+                delay = min(20.0, 0.6 * (2**attempt))
+                app.logger.warning("evm rpc proxy error: %s; retry in %.1fs", type(exc).__name__, delay)
+                time.sleep(delay)
+        raise APIError(
+            f"EVM RPC unavailable after retries: {type(last_error).__name__ if last_error else 'unknown'}",
+            503,
+        ) from last_error
 
     @app.get("/api/records")
     def records():
@@ -923,7 +1031,11 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         raw_crypto = request.form.get("client_info")
         if raw_crypto:
             if dev or not getattr(documents, "supports_client_encryption", False):
-                raise APIError("Client-encrypted uploads require an encrypted document store.", 409)
+                raise APIError(
+                    "Client-encrypted uploads require DOCUMENT_STORAGE_BACKEND=hippius "
+                    "(or local). The current store cannot accept browser-encrypted files.",
+                    409,
+                )
             if len(raw_crypto) > 8192:
                 raise APIError("Encryption metadata is too large.")
             try:
@@ -1041,20 +1153,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             if document is None or not document["has_document"]:
                 raise APIError("No uploaded document is available for this record", 404)
             if document["owner_id"] != g.uid:
-                permitted = recipient_has_api_grant(record_id, g.uid)
-                allowed = False
-                if permitted is not None:
-                    try:
-                        # Reuse DH verification and live registry checks, including revocation.
-                        access(permitted["id"])
-                        allowed = True
-                    except APIError:
-                        # Stale/mismatched API grant: fall through to vault hasGrant.
-                        allowed = False
-                if not allowed and recipient_has_on_chain_grant(record_id, g.uid):
-                    # Vault-signed AccessGrantSet is enough for MVP file delivery.
-                    allowed = True
-                if not allowed:
+                # Same ACL path as encryption metadata (dual-write soft-allow + live hasGrant).
+                if not recipient_can_view_record(record_id, g.uid):
                     raise APIError("Document not found or access denied", 403)
             if request.path.endswith('/download') and document['owner_id'] != g.uid and permission_level(record_id, g.uid) != 'download':
                 raise APIError("This record is shared for preview only", 403)
@@ -1067,7 +1167,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
     def grants():
         with lock:
             rows = db().execute("SELECT * FROM grants WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC", (g.uid, g.uid)).fetchall()
-            return jsonify([serialize(reconcile(row)) for row in rows] + wallet_grants())
+            return jsonify([serialize_grant(row) for row in rows] + wallet_grants())
 
     @app.post("/api/grants")
     def grant():
@@ -1106,7 +1206,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                                         (g.uid, recipient, record_json)).fetchone()
                 if existing:
                     if client_chain:
-                        results.append(serialize(reconcile(existing)))
+                        results.append(serialize_grant(existing))
                     else:
                         results.append(serialize(advance(existing)))
                     continue
@@ -1126,7 +1226,9 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                          owned[record_id]["name"], identifier, address, envelope, client_tx),
                     )
                     db().commit()
-                    results.append(serialize(reconcile(get_grant(grant_id))))
+                    # On-chain grant already succeeded in the browser; dual-write must
+                    # return 200 even if a follow-up eth_call flakes.
+                    results.append(serialize_grant(get_grant(grant_id)))
                 else:
                     identifier = hashlib.sha256(json.dumps(["medilink-resource-v1", supabase_url or "local-demo", g.uid, record_id]).encode()).hexdigest()
                     db().execute("INSERT INTO grants (id,owner_id,recipient_id,scope,records,record_name,identifier,status,secret) VALUES (?,?,?,?,?,?,?,'pending',?)",
@@ -1213,10 +1315,26 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         vault_local_tokens[token] = {"uid": g.uid, "op": operation, "exp": time.time() + VAULT_PRESIGN_TTL_S}
         return request.url_root.rstrip("/") + "/api/vault/local-object?token=" + token
 
+    def vault_uses_hippius() -> bool:
+        # When enabled, browser still uploads via /api/vault/local-object; the API
+        # stores the sealed blob on Hippius server-side (avoids browser→S3 CORS).
+        backend = (os.getenv("VAULT_STORAGE_BACKEND") or "local").strip().lower()
+        return backend == "hippius" and hippius_configured()
+
     def vault_exists_for(user_id: str) -> bool:
-        if hippius_configured():
+        if vault_uses_hippius():
             return hippius_object_exists(HIPPIUS_BUCKET, vault_object_key(user_id))
         return ensure_local_vault_file(user_id) is not None
+
+    def issue_vault_url(operation: str) -> tuple[str, str]:
+        """Return (url, backend). Always same-origin API URL for browser PUT/GET."""
+        backend = "hippius" if vault_uses_hippius() else "local"
+        if backend == "hippius":
+            try:
+                ensure_hippius_bucket(HIPPIUS_BUCKET)
+            except RuntimeError as exc:
+                raise APIError(f"Vault Hippius storage unavailable: {exc}", 503) from exc
+        return issue_local_vault_url(operation), backend
 
     @app.get("/api/vault/status")
     def vault_status():
@@ -1228,24 +1346,18 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             exists=exists,
             user_id=g.uid,
             object_key=vault_object_key(g.uid),
-            backend="hippius" if hippius_configured() else "local",
+            backend="hippius" if vault_uses_hippius() else "local",
         )
 
     @app.post("/api/vault/presign-put")
     def vault_presign_put():
         key = vault_object_key(g.uid)
-        if hippius_configured():
-            try:
-                url = generate_presigned_put_url(HIPPIUS_BUCKET, key, VAULT_PRESIGN_TTL_S)
-            except RuntimeError:
-                raise APIError("Could not create vault upload URL.", 503)
-            return jsonify(url=url, method="PUT", object_key=key, backend="hippius",
-                           headers={"Content-Type": "application/json"})
+        url, backend = issue_vault_url("put")
         return jsonify(
-            url=issue_local_vault_url("put"),
+            url=url,
             method="PUT",
             object_key=key,
-            backend="local",
+            backend=backend,
             headers={"Content-Type": "application/json"},
         )
 
@@ -1254,19 +1366,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         key = vault_object_key(g.uid)
         if not vault_exists_for(g.uid):
             raise APIError("No vault keystore found for this account.", 404)
-        if hippius_configured():
-            try:
-                url = generate_presigned_url(HIPPIUS_BUCKET, key, VAULT_PRESIGN_TTL_S)
-            except RuntimeError:
-                raise APIError("Could not create vault download URL.", 503)
-            return jsonify(url=url, method="GET", object_key=key, backend="hippius", headers={})
-        return jsonify(
-            url=issue_local_vault_url("get"),
-            method="GET",
-            object_key=key,
-            backend="local",
-            headers={},
-        )
+        url, backend = issue_vault_url("get")
+        return jsonify(url=url, method="GET", object_key=key, backend=backend, headers={})
 
     @app.route("/api/vault/local-object", methods=["GET", "PUT"])
     def vault_local_object():
@@ -1276,6 +1377,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         if not meta or meta["exp"] <= time.time():
             raise APIError("Vault URL expired or invalid.", 401)
         user_id = meta["uid"]
+        key = vault_object_key(user_id)
+        use_hippius = vault_uses_hippius()
         path = local_vault_path(user_id)
         if request.method == "PUT":
             if meta["op"] != "put":
@@ -1285,12 +1388,28 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 raise APIError("Empty vault upload.", 400)
             if len(body) > VAULT_MAX_BYTES:
                 raise APIError("Vault blob too large.", 413)
-            path.write_bytes(body)
-            path.chmod(0o600)
+            if use_hippius:
+                try:
+                    ensure_hippius_bucket(HIPPIUS_BUCKET)
+                    hippius_put_object(HIPPIUS_BUCKET, key, body)
+                except RuntimeError as exc:
+                    raise APIError(f"Could not store vault on Hippius: {exc}", 503) from exc
+            else:
+                path.write_bytes(body)
+                path.chmod(0o600)
             vault_local_tokens.pop(token, None)
-            return jsonify(ok=True), 200
+            return jsonify(ok=True, backend="hippius" if use_hippius else "local"), 200
         if meta["op"] != "get":
             raise APIError("Vault URL is not valid for download.", 403)
+        if use_hippius:
+            try:
+                body = hippius_get_object(HIPPIUS_BUCKET, key)
+            except FileNotFoundError:
+                raise APIError("No vault keystore found for this account.", 404)
+            except RuntimeError as exc:
+                raise APIError(f"Could not load vault from Hippius: {exc}", 503) from exc
+            vault_local_tokens.pop(token, None)
+            return Response(body, status=200, content_type="application/json")
         if ensure_local_vault_file(user_id) is None:
             raise APIError("No vault keystore found for this account.", 404)
         path = local_vault_path(user_id)

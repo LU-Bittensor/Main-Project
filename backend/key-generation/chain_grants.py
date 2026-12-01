@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import RLock
 
 from web3 import Web3
-from web3.exceptions import TransactionNotFound
+from web3.exceptions import MethodUnavailable, TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
 from web3.middleware import ExtraDataToPOAMiddleware
 
@@ -31,10 +31,32 @@ class ChainGrants:
         self.account = self.w3.eth.account.from_key(operator_key)
         self.lock = RLock()
         self.fund_local_wallets = fund_local_wallets
+        self._validated_registries: set[str] = set()
         if fund_local_wallets and self.chain_id != 31337:
             raise RuntimeError("Automatic test funding is restricted to local Hardhat chain 31337")
-        self.identity = [self.chain_id, self.w3.eth.get_block(0)["hash"].hex(),
-                         self.account.address, Web3.keccak(hexstr=artifact["bytecode"]).hex(), self.registry_address]
+        # Subtensor EVM (945/964): public RPCs often omit block 0 and return an
+        # unstable "earliest" hash, so fingerprint by chain id only there.
+        self.identity = [
+            self.chain_id,
+            self._chain_fingerprint(),
+            self.account.address,
+            Web3.keccak(hexstr=artifact["bytecode"]).hex(),
+            self.registry_address,
+        ]
+
+    def _chain_fingerprint(self) -> str:
+        if self.chain_id in (945, 964):
+            return f"chain:{self.chain_id}"
+        for block_id in (0, "earliest", 1, "latest"):
+            try:
+                block = self.w3.eth.get_block(block_id)
+            except Exception:
+                continue
+            block_hash = block.get("hash") if block is not None else None
+            if block_hash is None:
+                continue
+            return block_hash.hex() if hasattr(block_hash, "hex") else str(block_hash)
+        return f"chain:{self.chain_id}"
 
     def contract(self, address):
         return self.w3.eth.contract(address=Web3.to_checksum_address(address), abi=self.abi)
@@ -55,15 +77,34 @@ class ChainGrants:
 
         Bounded log ranges avoid single oversized RPC requests. A production
         indexer can replace this scan without changing live download checks.
+
+        Public Subtensor RPCs often deny eth_getLogs (MethodUnavailable). In that
+        case return [] so SQLite-backed grants still list; live checks use eth_call.
         """
         self.validate_registry(address)
         contract = self.contract(address)
         latest = {}
         tip = self.w3.eth.block_number
-        for start in range(0, tip + 1, 2000):
-            for log in contract.events.AccessGrantSet().get_logs(from_block=start, to_block=min(start + 1999, tip)):
-                args = log['args']
-                latest[(bytes(args['resourceId']), args['grantee'])] = log
+        try:
+            start_block = int(os.getenv("EVM_START_BLOCK", "0") or "0")
+        except ValueError:
+            start_block = 0
+        start_block = max(0, min(start_block, tip))
+        try:
+            for start in range(start_block, tip + 1, 2000):
+                for log in contract.events.AccessGrantSet().get_logs(
+                        from_block=start, to_block=min(start + 1999, tip)):
+                    args = log['args']
+                    latest[(bytes(args['resourceId']), args['grantee'])] = log
+        except MethodUnavailable:
+            return []
+        except Web3RPCError as exc:
+            message = str(exc).lower()
+            if any(token in message for token in (
+                    "method not allowed", "method unavailable", "eth_getlogs",
+                    "prohibited_shape", "shape_denylist")):
+                return []
+            raise
         results = []
         for (resource, grantee), log in latest.items():
             owner, data_hash, cid, exists = contract.functions.resources(resource).call()
@@ -111,11 +152,15 @@ class ChainGrants:
         return runtimes
 
     def validate_registry(self, address):
-        code = bytes(self.w3.eth.get_code(address))
+        key = Web3.to_checksum_address(address)
+        if key in self._validated_registries:
+            return
+        code = bytes(self.w3.eth.get_code(key))
         if not code:
             raise RuntimeError("No contract at registry address")
         if code not in self.accepted_runtimes():
             raise RuntimeError("Registry bytecode does not match AccessRegistry.sol; check chain/address")
+        self._validated_registries.add(key)
 
     def deploy(self, save_hash):
         return self.transact(self.factory.constructor(), self.account.key, save_hash)
@@ -133,8 +178,10 @@ class ChainGrants:
             resource_id, data_hash, cid), self.account.key, save_hash)
 
     def register(self, address, resource_id, wallet, shared_secret, save_hash):
+        # Opaque ACL commitment only; document keys stay off-chain (X25519 wrap).
         return self.transact(self.contract(address).functions.grantAccess(
-            resource_id, wallet, derive_commitment(shared_secret)), self.account.key, save_hash)
+            resource_id, wallet, derive_commitment(shared_secret)
+        ), self.account.key, save_hash)
 
     def has_grant(self, address, resource_id, wallet):
         return self.contract(address).functions.hasGrant(resource_id, wallet).call()

@@ -38,12 +38,16 @@ CONTRACT_ADDRESS = os.getenv("CONTRACT_ADDRESS")  # AccessRegistry (or ACCESS_RE
 OWNER_PRIVATE_KEY = os.getenv("OWNER_PRIVATE_KEY") # H160 EVM wallet private key — NOT your Bittensor coldkey
 USER_PRIVATE_KEY = os.getenv("USER_PRIVATE_KEY") # H160 EVM wallet private key for the accessing user
 
-# Hippius S3 config for storing encrypted medical records (not used in the DH exchange flow, but part of the overall MediLink architecture)
-HIPPIUS_ACCESS_KEY = os.getenv("HIPPIUS_ACCESS_KEY") # from console.hippius.com/dashboard/settings — format: hip_xxxxx
-HIPPIUS_SECRET_KEY = os.getenv("HIPPIUS_SECRET_KEY") # from console.hippius.com/dashboard/settings
-HIPPIUS_BUCKET = os.getenv("HIPPIUS_BUCKET") # your Hippius bucket name
-HIPPIUS_KEY = os.getenv("HIPPIUS_KEY") # object path within the bucket, e.g. patient-records/record-001.json
-URL_EXPIRATION = os.getenv("URL_EXPIRATION", "300") # presigned URL lifetime in seconds (default 5 minutes)
+# Hippius S3 for vault keystores (document bodies use hippius_storage.py separately).
+# Accept both legacy vault names and the document-store names used in .env / Cloud Run.
+HIPPIUS_ACCESS_KEY = os.getenv("HIPPIUS_ACCESS_KEY") or os.getenv("HIPPIUS_ACCESS_KEY_ID")
+HIPPIUS_SECRET_KEY = os.getenv("HIPPIUS_SECRET_KEY") or os.getenv("HIPPIUS_SECRET_ACCESS_KEY")
+_HIPPIUS_NAMESPACE = (os.getenv("HIPPIUS_NAMESPACE") or "").strip().lower()
+HIPPIUS_BUCKET = os.getenv("HIPPIUS_BUCKET") or (
+    f"ml-vaults-{_HIPPIUS_NAMESPACE}" if _HIPPIUS_NAMESPACE else None
+)
+HIPPIUS_KEY = os.getenv("HIPPIUS_KEY")  # optional single-object override (legacy demos)
+URL_EXPIRATION = os.getenv("URL_EXPIRATION", "300")  # presigned URL lifetime in seconds
 
 #Contract ABI 
 CONTRACT_ABI = [
@@ -269,6 +273,29 @@ def hippius_configured() -> bool:
     return bool(HIPPIUS_ACCESS_KEY and HIPPIUS_SECRET_KEY and HIPPIUS_BUCKET)
 
 
+def ensure_hippius_bucket(bucket: str | None = None) -> str:
+    """Create the vault bucket if missing. Idempotent for already-owned buckets."""
+    name = bucket or HIPPIUS_BUCKET
+    if not name:
+        raise RuntimeError("HIPPIUS_BUCKET (or HIPPIUS_NAMESPACE) is not configured.")
+    if not hippius_configured():
+        raise RuntimeError("Hippius credentials are not configured.")
+    try:
+        get_Hippius_client().create_bucket(Bucket=name)
+    except Exception as exc:
+        code = ""
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            code = str(response.get("Error", {}).get("Code", ""))
+        if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists", "409"):
+            # Some gateways omit ACL/create quirks; head_bucket is enough if it exists.
+            try:
+                get_Hippius_client().head_bucket(Bucket=name)
+            except Exception as head_exc:
+                raise RuntimeError(f"Failed to ensure Hippius vault bucket: {exc}") from head_exc
+    return name
+
+
 def hippius_object_exists(bucket: str, key: str) -> bool:
     from botocore.exceptions import ClientError
     try:
@@ -279,6 +306,26 @@ def hippius_object_exists(bucket: str, key: str) -> bool:
         if code in ("404", "NoSuchKey", "NotFound"):
             return False
         raise RuntimeError(f"Failed to head Hippius object: {exc}") from exc
+
+
+def hippius_put_object(bucket: str, key: str, body: bytes, content_type: str = "application/json") -> None:
+    try:
+        get_Hippius_client().put_object(
+            Bucket=bucket, Key=key, Body=body, ContentType=content_type
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to put Hippius object: {exc}") from exc
+
+
+def hippius_get_object(bucket: str, key: str) -> bytes:
+    from botocore.exceptions import ClientError
+    try:
+        return get_Hippius_client().get_object(Bucket=bucket, Key=key)["Body"].read()
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            raise FileNotFoundError(key) from exc
+        raise RuntimeError(f"Failed to get Hippius object: {exc}") from exc
 
 # Connect to node and return (web3, contract) instances
 def get_contract():
