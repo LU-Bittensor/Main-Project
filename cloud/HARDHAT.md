@@ -9,7 +9,7 @@ gcloud builds submit . --config cloud/cloudbuild.yaml --substitutions=_REGION=YO
 
 In Cloud Run, edit the existing service and deploy a new revision:
 
-1. Set the ingress container name to `api`, image to `YOUR_REGION-docker.pkg.dev/peaceful-access-513919-e6/medilink/api:hardhat`, and port to 8080. Preserve all Supabase, Hippius, Epic and GRANT_MASTER_KEY settings described in ../CLOUD_RUN.md.
+1. Set the ingress container name to `api`, image to `YOUR_REGION-docker.pkg.dev/peaceful-access-513919-e6/medilink/api:hardhat`, and port to 8080. Preserve all Supabase, Hippius, Epic and GRANT_MASTER_KEY settings described in ../CLOUD_RUN.md. Also set `VAULT_STORAGE_BACKEND=hippius` so vault enroll/unlock survives instance replacement (see CLOUD_RUN.md).
 2. Add `HARDHAT_SIDECAR=true` to **api**. Bootstrap automatically sets GRANT_CHAIN_ENABLED, RPC_URL, CHAIN_ID, OWNER_PRIVATE_KEY, REGISTRY_ADDRESS, FAUCET_ADDRESS and FAUCET_OPERATOR_PRIVATE_KEY for this test mode. Remove overrides for those values to avoid confusion. Do not use real-funded keys.
 3. Add a second container named `hardhat` using `YOUR_REGION-docker.pkg.dev/peaceful-access-513919-e6/medilink/hardhat:demo`. Do not make it an ingress container. Allocate 1 CPU and 1 GiB memory to each container.
 4. Add a startup probe to **hardhat**: HTTP GET `/ready`, port **8546**, period 2 seconds, timeout 1 second, failure threshold 120. It succeeds only after both contracts are deployed and the faucet is funded.

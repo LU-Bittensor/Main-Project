@@ -2,7 +2,7 @@
 
 For a disposable Hardhat node alongside the API, use [cloud/HARDHAT.md](cloud/HARDHAT.md). It includes the two-image build, dashboard startup ordering, and exact Netlify variables.
 
-The frontend stays on Netlify. Build from **Main-Project**, not backend/ or the outer Hippius SDK repository. The root Dockerfile and backend/Dockerfile both require this same context. The image includes Flask, Gunicorn, Epic's shared Python modules and the compiled AccessRegistry artifact. It excludes local databases, .env files and frontend assets, and runs as a non-root user. Do not run start_backend.sh inside the container: that starts a local test blockchain.
+The frontend stays on Netlify. Build from **Main-Project**, not backend/ or the outer Hippius SDK repository. The root Dockerfile and backend/Dockerfile both require this same context. The image includes Flask, Gunicorn, Epic helpers under `backend/key-generation/`, and the compiled AccessRegistry artifact. It excludes local databases, .env files and frontend assets, and runs as a non-root user. Do not run start_backend.sh inside the container: that starts a local test blockchain. Pushing `pre-prod` updates source only; someone with GCP access must rebuild/redeploy Cloud Run (see below or [cloud/HARDHAT.md](cloud/HARDHAT.md)).
 
 ## Runtime configuration
 
@@ -13,6 +13,7 @@ Configure these in Cloud Run Variables & Secrets before deployment. Store secret
 - GRANT_MASTER_KEY: existing persistent key, 64 hex characters; never generate a new key on each restart.
 - FRONTEND_ORIGINS=https://med1link.netlify.app
 - DOCUMENT_STORAGE_BACKEND=hippius
+- VAULT_STORAGE_BACKEND=hippius (and HIPPIUS_BUCKET if used): required for durable multi-device vault blobs via the API proxy; default without this is local disk inside the container (ephemeral on Cloud Run).
 - HIPPIUS_ACCESS_KEY_ID, HIPPIUS_SECRET_ACCESS_KEY, HIPPIUS_PATIENT_HASH_KEY, HIPPIUS_STORAGE_MASTER_KEY, HIPPIUS_NAMESPACE: reuse your existing values. Apply the repository's Supabase document/storage/client-encryption migrations first.
 - EPIC_CLIENT_ID, EPIC_REDIRECT_URI: registered Epic client and exact frontend callback URL (e.g. https://med1link.netlify.app/external-import/callback). Register that URL with Epic.
 - GRANT_CHAIN_ENABLED defaults to false. For chain grants set true, RPC_URL to a remotely reachable EVM endpoint, OWNER_PRIVATE_KEY to the operator key, and REGISTRY_ADDRESS to the deployed registry. Set the appropriate CHAIN_ID and faucet settings when using those features. Localhost RPC and public Hardhat test keys are not a remote blockchain deployment.
