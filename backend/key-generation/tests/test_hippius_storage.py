@@ -65,6 +65,8 @@ class FakeCatalog:
             offset = int(params.get('offset', 0)); limit = int(params.get('limit', len(matched)))
             return copy.deepcopy(matched[offset:offset+limit])
         if method == 'POST':
+            if table == 'document_key_envelopes':  # on_conflict upsert
+                rows[:] = [r for r in rows if (r['object_id'], r['recipient_id']) != (json['object_id'], json['recipient_id'])]
             if table == 'patient_storage' and any(r['owner_id'] == json['owner_id'] for r in rows): return []
             row = {'id': str(uuid.uuid4()), 'status': 'provisioning' if table == 'patient_storage' else 'pending', **json}
             rows.append(row)
