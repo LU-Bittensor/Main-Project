@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 
 from documents import DocumentStorageError, metadata
+from record_views import LocalViewRows
 
 
 class LocalDocumentStore:
@@ -40,6 +41,7 @@ class LocalDocumentStore:
                     recipient_id TEXT NOT NULL, envelope TEXT NOT NULL,
                     PRIMARY KEY (record_id, recipient_id));
             """)
+        self.view_rows = LocalViewRows(self.path)
 
     def _db(self):
         """Open a short-lived SQLite connection with integrity constraints."""
@@ -142,3 +144,11 @@ class LocalDocumentStore:
             info['envelope'] = envelope
             db.execute('UPDATE documents SET client_info=? WHERE id=? AND owner_id=?',
                        (json.dumps(info, sort_keys=True), identifier, owner))
+
+    def delete(self, identifier, owner):
+        """Permanently remove one encrypted file and its wrapped keys. Used only for temporary record views."""
+        with closing(self._db()) as db, db:
+            db.execute('PRAGMA secure_delete=ON')
+            if db.execute('SELECT id FROM documents WHERE id=? AND owner_id=?', (identifier, owner)).fetchone():
+                db.execute('DELETE FROM envelopes WHERE record_id=?', (identifier,))
+                db.execute('DELETE FROM documents WHERE id=? AND owner_id=?', (identifier, owner))

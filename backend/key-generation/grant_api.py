@@ -26,6 +26,7 @@ from epic_oauth import EpicOAuth, EpicOAuthError
 from web3 import Web3
 from epic_import import EpicImports, EpicImportError
 from epic_share import ImportDocumentStore
+from record_views import VIEW_KIND, RecordViews, parse_expiry, utc_now
 
 from DHkey_share import (
     HIPPIUS_BUCKET,
@@ -255,6 +256,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
     uploads_configured = dev or storage_backend == "local" or bool(server_key)
     if not dev:
         documents = ImportDocumentStore(documents, epic_imports, uploads_configured)
+    views = RecordViews(documents) if getattr(documents, 'supports_client_encryption', False) else None
+    app.extensions['record_views'] = views
 
 
     def enroll(uid, name, *, wallet=None, x25519_public_key_b64=None):
@@ -318,7 +321,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
 
     @app.before_request
     def authenticate():
-        if request.path == "/api/records" and request.method == "POST":
+        if request.path in ("/api/records", "/api/views") and request.method == "POST":
             request.max_content_length = MAX_DOCUMENT_BYTES + 64 * 1024
         origin = request.headers.get("Origin")
         if origin and origin not in allowed_origins:
@@ -376,7 +379,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
     def owner_records():
         if dev:
             return (DEMO_RECORDS if g.uid == "patient" else []) + documents.owned(g.uid)
-        return documents.owned(g.uid)
+        # Temporary views are listed by /api/views and can never be shared again.
+        return [record for record in documents.owned(g.uid) if record["kind"] != VIEW_KIND]
 
     def serialize(row):
         item = {key: row[key] for key in ("id", "owner_id", "recipient_id", "scope", "status", "tx_hash", "error",
@@ -419,7 +423,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             except (ValueError, TypeError):
                 continue
             document = documents.get(record_id)
-            if not document or document['owner_id'] != owner['id']:
+            if not document or document['owner_id'] != owner['id'] or document['kind'] == VIEW_KIND:
                 continue
             result.append(dict(
                 id=record_id + ':' + peer['id'], owner_id=owner['id'], owner_name=owner['name'],
@@ -558,13 +562,21 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         # RPC transport failures raise; callers decide fail-closed vs dual-write soft-allow.
         return bool(chain.wallet_resource(address, record_id, owner['wallet'], user['wallet']))
 
-    def recipient_can_view_record(record_id: str, recipient_id: str) -> bool:
+    def recipient_can_view_record(document, recipient_id: str) -> bool:
         """Authorize envelope/document reads. Never soft-allow on RPC failure.
 
         Vault client_chain grants use live hasGrant (not custodial DH /access).
         Classical API grants still run /access. Any RPC transport error is 503.
+        A temporary view must also be unexpired and not ended, whatever the chain says.
         """
-        permitted = recipient_has_api_grant(record_id, recipient_id)
+        record_id = document["id"]
+        is_view = document["kind"] == VIEW_KIND
+        if is_view:
+            if views is None or not views.allows(record_id, recipient_id):
+                return False
+            if not chain:
+                return True
+        permitted = None if is_view else recipient_has_api_grant(record_id, recipient_id)
         if permitted and permitted["status"] == "active" and not is_client_chain_grant(permitted):
             try:
                 access(permitted["id"])
@@ -1039,8 +1051,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
     def records():
         return jsonify(owner_records())
 
-    @app.post("/api/records")
-    def upload_document():
+    def require_patient(action):
         if dev:
             patient = g.uid == "patient"
         else:
@@ -1050,7 +1061,11 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             result.raise_for_status()
             patient = any(row.get("role") == "patient" for row in result.json())
         if not patient:
-            raise APIError("Only patients can upload documents", 403)
+            raise APIError("Only patients can " + action, 403)
+
+    @app.post("/api/records")
+    def upload_document():
+        require_patient("upload documents")
         upload = request.files.get("file")
         if upload is None or not upload.filename:
             raise APIError("Choose a document to upload")
@@ -1101,6 +1116,8 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         kind = (request.form.get("kind") or "Document").strip() or "Document"
         if len(kind) > 50 or any(ord(c) < 32 for c in kind):
             raise APIError("Use a record type of 1–50 characters without control characters")
+        if kind == VIEW_KIND:
+            raise APIError("This record type is reserved for temporary views")
         if client_info:
             return jsonify(documents.add(g.uid, name, tags, mime, content, kind=kind,
                 identifier=client_info['manifest']['record_id'], client_info=client_info)), 201
@@ -1130,7 +1147,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 return jsonify(level=level)
             if document['owner_id'] == g.uid:
                 return jsonify(level='download')
-            if not recipient_can_view_record(record_id, g.uid):
+            if not recipient_can_view_record(document, g.uid):
                 raise APIError("Document not found or access denied", 403)
             return jsonify(level=permission_level(record_id, g.uid))
 
@@ -1141,7 +1158,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             document = documents.get(record_id)
             if document is None:
                 raise APIError("Record not found", 404)
-            if document["owner_id"] != g.uid and not recipient_can_view_record(record_id, g.uid):
+            if document["owner_id"] != g.uid and not recipient_can_view_record(document, g.uid):
                 raise APIError("Record not found or access denied", 403)
             return jsonify(document)
 
@@ -1205,7 +1222,9 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             owner = document['owner_id']
             if request.method == 'POST' and owner != g.uid:
                 raise APIError("Only the owner can share document keys", 403)
-            if owner != g.uid and not recipient_can_view_record(record_id, g.uid):
+            if request.method == 'POST' and document["kind"] == VIEW_KIND:
+                raise APIError("A temporary view belongs to one recipient. Create another view instead.", 409)
+            if owner != g.uid and not recipient_can_view_record(document, g.uid):
                 raise APIError("Record not found or access denied", 403)
             if not hasattr(documents, 'encryption_info'):
                 if request.method == 'POST':
@@ -1232,6 +1251,70 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             documents.save_envelope(record_id, owner, peer['id'], body['envelope'])
             return jsonify(saved=True)
 
+    def require_views():
+        if views is None:
+            raise APIError("Temporary views require encrypted document storage.", 409)
+        return views
+
+    def serialize_view(view):
+        owner = db().execute("SELECT name FROM users WHERE id=?", (view["owner_id"],)).fetchone()
+        return {**view, "owner_name": owner["name"] if owner else "MediLink user"}
+
+    @app.get("/api/views")
+    def list_views():
+        return jsonify([serialize_view(view) for view in require_views().for_user(g.uid)])
+
+    @app.post("/api/views")
+    def create_view():
+        """Store a browser-encrypted view for one recipient, with an end date the API enforces."""
+        require_views()
+        require_patient("share record views")
+        upload = request.files.get("file")
+        raw = request.form.get("view", "")
+        if upload is None or not 0 < len(raw) <= 8192:
+            raise APIError("Expected an encrypted view and its details")
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict) or set(body) != {"recipient_id", "expires_at", "client_info", "envelope"}:
+                raise ValueError("Invalid view details")
+            expires = parse_expiry(body["expires_at"], utc_now())
+        except ValueError:
+            raise APIError("Choose an end date between 5 minutes and 1 year from now.") from None
+        recipient = body["recipient_id"]
+        if not isinstance(recipient, str) or recipient == g.uid:
+            raise APIError("Select another registered user")
+        owner = db().execute("SELECT * FROM users WHERE id=?", (g.uid,)).fetchone()
+        peer = db().execute("SELECT * FROM users WHERE id=?", (recipient,)).fetchone()
+        if not owner or not owner["x25519_public_key_b64"]:
+            raise APIError("Unlock and enroll your vault first", 409)
+        if not peer or not peer["x25519_public_key_b64"]:
+            raise APIError("Recipient must unlock and enroll their vault", 409)
+        content = upload.read(MAX_DOCUMENT_BYTES + 29)
+        if len(content) > MAX_DOCUMENT_BYTES + 28:
+            raise APIError("This view is larger than 10 MB. Choose fewer records.", 413)
+        try:
+            validate_upload(body["client_info"], content, g.uid, owner["wallet"], owner["x25519_public_key_b64"])
+            manifest = body["client_info"]["manifest"]
+            if manifest["mime"] != "text/plain":
+                raise ValueError("Invalid view type")
+            validate_envelope(manifest, body["envelope"], peer["id"], peer["x25519_public_key_b64"])
+        except (ValueError, TypeError, KeyError):
+            raise APIError("Invalid encrypted view. Unlock your vault and try again.") from None
+        require_current_sender(manifest, body["envelope"])
+        if views.rows.get(manifest["record_id"]) or documents.get(manifest["record_id"]):
+            raise APIError("This view already exists", 409)
+        row = views.create(owner=g.uid, recipient=peer["id"], recipient_name=peer["name"], expires=expires,
+                           content=content, client_info=body["client_info"], envelope=body["envelope"])
+        return jsonify(serialize_view(views.describe(row))), 201
+
+    @app.post("/api/views/<view_id>/end")
+    def end_view(view_id):
+        """Stop access now. Deletion is confirmed by deleted_at, or retried in the background."""
+        row = require_views().rows.get(view_id)
+        if row is None or row["owner_id"] != g.uid or row["state"] == "creating":
+            raise APIError("View not found", 404)
+        return jsonify(serialize_view(views.describe(views.end(view_id, "revoked"))))
+
     @app.post("/api/records/<record_id>/download")
     @app.post("/api/records/<record_id>/document")
     def view_document(record_id):
@@ -1242,7 +1325,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 raise APIError("No uploaded document is available for this record", 404)
             if document["owner_id"] != g.uid:
                 # Same ACL path as encryption metadata (dual-write soft-allow + live hasGrant).
-                if not recipient_can_view_record(record_id, g.uid):
+                if not recipient_can_view_record(document, g.uid):
                     raise APIError("Document not found or access denied", 403)
             if request.path.endswith('/download') and document['owner_id'] != g.uid and permission_level(record_id, g.uid) != 'download':
                 raise APIError("This record is shared for preview only", 403)
@@ -1577,6 +1660,8 @@ def main():
         print(f"Local test data: {directory.resolve()}", flush=True)
         print(f"Local vault store: {resolve_local_vault_dir(directory).resolve()}", flush=True)
     app = create_app(dev=args.dev, chain=chain, data_dir=directory)
+    if app.extensions["record_views"]:
+        app.extensions["record_views"].start_sweeper()
     app.run(host="127.0.0.1", port=args.port, debug=False)
 
 

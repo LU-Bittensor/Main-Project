@@ -12,6 +12,7 @@ import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from documents import SupabaseDocumentStore, DocumentStorageError, MAX_DOCUMENT_BYTES, metadata
+from record_views import SupabaseViewRows
 
 MAGIC = b'MLHP1'
 
@@ -72,6 +73,7 @@ class HippiusDocumentStore(SupabaseDocumentStore):
                  namespace=None, catalog=None, key_version='v1', anonymous=None):
         super().__init__(url, secret_key)
         self.catalog = catalog or Catalog(url, secret_key)
+        self.view_rows = SupabaseViewRows(self.catalog)
         self.hash_key = hash_key if hash_key is not None else env_key('HIPPIUS_PATIENT_HASH_KEY')
         self.master_key = master_key if master_key is not None else env_key('HIPPIUS_STORAGE_MASTER_KEY')
         self.namespace = namespace or os.getenv('HIPPIUS_NAMESPACE', '')
@@ -273,3 +275,33 @@ class HippiusDocumentStore(SupabaseDocumentStore):
                                   headers={'Prefer': 'return=representation'}, json={'client_info': info})
         if not rows:
             raise DocumentStorageError('Encrypted document unavailable.')
+
+    def delete(self, identifier, owner):
+        """Permanently remove one browser-encrypted file. Used only for temporary record views.
+
+        Wrapped keys go first, so any ciphertext a storage node still holds has no key here.
+        The catalog entry goes last, so a failed deletion can find the object and try again.
+        """
+        returned = {'Prefer': 'return=representation'}
+        # Matches unfinished uploads too: they have no record row pointing at them.
+        objects = self.catalog.table('storage_objects', params={'owner_id': 'eq.' + owner,
+            'client_info->manifest->>record_id': 'eq.' + identifier, 'select': 'id,object_key,patient_storage_id'})
+        for obj in objects:
+            self.catalog.table('document_key_envelopes', 'DELETE', params={'object_id': 'eq.' + obj['id']}, headers=returned)
+            patient = self.catalog.table('patient_storage', params={'id': 'eq.' + obj['patient_storage_id'],
+                'owner_id': 'eq.' + owner, 'select': 'bucket_name'})[0]
+            location = {'Bucket': patient['bucket_name'], 'Key': obj['object_key']}
+            self.s3.delete_object(**location)
+            self._confirm_deleted(location)
+            self.request('DELETE', params={'id': 'eq.' + identifier, 'owner_id': 'eq.' + owner,
+                                           'storage_object_id': 'eq.' + obj['id']}, headers=returned)
+            self.catalog.table('storage_objects', 'DELETE', params={'id': 'eq.' + obj['id']}, headers=returned)
+
+    def _confirm_deleted(self, location):
+        try:
+            self.s3.head_object(**location)
+        except Exception as error:
+            if getattr(error, 'response', {}).get('ResponseMetadata', {}).get('HTTPStatusCode') == 404:
+                return
+            raise
+        raise ValueError('Object is still stored')
