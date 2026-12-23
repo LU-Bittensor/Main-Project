@@ -20,6 +20,13 @@ class ImportDocumentStore:
     def supports_client_encryption(self):
         return getattr(self.documents, 'supports_client_encryption', False)
 
+    @property
+    def view_rows(self):
+        return self.documents.view_rows
+
+    def delete(self, identifier, owner):
+        return self.documents.delete(identifier, owner)
+
     def encryption_info(self, identifier, owner, recipient):
         if identifier.startswith(PREFIX) or not self.supports_client_encryption:
             return None

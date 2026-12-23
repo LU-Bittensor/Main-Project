@@ -19,6 +19,7 @@ class FakeS3:
         self.objects = {}
         self.public = False
         self.fail_put = False
+        self.fail_delete = False
     def create_bucket(self, Bucket, ACL):
         assert ACL == 'private'
         self.buckets.add(Bucket)
@@ -32,6 +33,16 @@ class FakeS3:
         self.objects[Bucket, Key] = Body
     def get_object(self, Bucket, Key):
         return {'Body': io.BytesIO(self.objects[Bucket, Key])}
+    def delete_object(self, Bucket, Key):
+        if self.fail_delete: raise RuntimeError('storage unavailable')
+        self.objects.pop((Bucket, Key), None)
+    def head_object(self, Bucket, Key):
+        if (Bucket, Key) not in self.objects: raise ObjectMissing()
+        return {}
+
+
+class ObjectMissing(Exception):
+    response = {'ResponseMetadata': {'HTTPStatusCode': 404}}
 
 
 class AccessDenied(Exception):
@@ -43,9 +54,17 @@ class FakeAnonymous:
     def list_objects_v2(self, **kwargs): raise AccessDenied()
 
 
+def json_path(row, key):
+    """Read a plain column or a PostgREST path such as client_info->manifest->>record_id."""
+    value = row
+    for part in key.replace('->>', '->').split('->'):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
 class FakeCatalog:
     def __init__(self):
-        self.tables = {k: [] for k in ('patient_storage', 'storage_objects', 'records', 'document_key_envelopes')}
+        self.tables = {k: [] for k in ('patient_storage', 'storage_objects', 'records', 'document_key_envelopes', 'record_views')}
         self.lose_publish_response = False
     def table(self, table, method='GET', params=None, json=None, headers=None):
         params = params or {}
@@ -60,7 +79,7 @@ class FakeCatalog:
             if self.lose_publish_response: raise RuntimeError('timeout after commit')
             return [copy.deepcopy(row)]
         rows = self.tables[table]
-        matched = [r for r in rows if all(str(r.get(k)) == v[3:] for k, v in params.items() if isinstance(v, str) and v.startswith('eq.'))]
+        matched = [r for r in rows if all(str(json_path(r, k)) == v[3:] for k, v in params.items() if isinstance(v, str) and v.startswith('eq.'))]
         if method == 'GET':
             offset = int(params.get('offset', 0)); limit = int(params.get('limit', len(matched)))
             return copy.deepcopy(matched[offset:offset+limit])
@@ -68,9 +87,18 @@ class FakeCatalog:
             if table == 'document_key_envelopes':  # on_conflict upsert
                 rows[:] = [r for r in rows if (r['object_id'], r['recipient_id']) != (json['object_id'], json['recipient_id'])]
             if table == 'patient_storage' and any(r['owner_id'] == json['owner_id'] for r in rows): return []
+            if table == 'record_views':
+                json = {'ended_at': None, 'ended_reason': None, 'deleted_at': None, **json}
             row = {'id': str(uuid.uuid4()), 'status': 'provisioning' if table == 'patient_storage' else 'pending', **json}
             rows.append(row)
             return [copy.deepcopy(row)]
+        if method == 'DELETE':
+            if table == 'storage_objects':  # Foreign keys: nothing may still point at the object.
+                ids = {r['id'] for r in matched}
+                assert not any(r['storage_object_id'] in ids for r in self.tables['records'])
+                assert not any(r['object_id'] in ids for r in self.tables['document_key_envelopes'])
+            rows[:] = [r for r in rows if r not in matched]
+            return copy.deepcopy(matched)
         if method == 'PATCH':
             for row in matched: row.update(json)
             return copy.deepcopy(matched)

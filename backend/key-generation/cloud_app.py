@@ -51,6 +51,8 @@ def create_cloud_app():
         chain = ChainGrants(os.environ["RPC_URL"], os.environ["OWNER_PRIVATE_KEY"],
                             fund_local_wallets=False)
     app = create_app(dev=False, chain=chain)
+    if app.extensions['record_views']:
+        app.extensions['record_views'].start_sweeper()
     # Cloud Run terminates TLS before forwarding to Gunicorn. Trust only the
     # proxy's scheme so absolute vault URLs retain HTTPS (not host/IP headers).
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=0,
