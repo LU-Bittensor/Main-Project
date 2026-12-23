@@ -30,6 +30,16 @@ class ImportDocumentStore:
             raise DocumentStorageError('This source does not support client document encryption.')
         return self.documents.save_envelope(identifier, owner, recipient, envelope)
 
+    def share_envelopes(self, identifier, owner):
+        if identifier.startswith(PREFIX) or not self.supports_client_encryption:
+            raise DocumentStorageError('This source does not support client document encryption.')
+        return self.documents.share_envelopes(identifier, owner)
+
+    def save_owner_envelope(self, identifier, owner, envelope):
+        if identifier.startswith(PREFIX) or not self.supports_client_encryption:
+            raise DocumentStorageError('This source does not support client document encryption.')
+        return self.documents.save_owner_envelope(identifier, owner, envelope)
+
     def _snapshot(self, identifier, owner=None):
         value = identifier.removeprefix(PREFIX)
         try:

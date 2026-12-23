@@ -123,3 +123,22 @@ class LocalDocumentStore:
             db.execute('INSERT INTO envelopes VALUES (?,?,?) '
                        'ON CONFLICT(record_id,recipient_id) DO UPDATE SET envelope=excluded.envelope',
                        (identifier, recipient, json.dumps(envelope)))
+
+    def share_envelopes(self, identifier, owner):
+        """Every recipient envelope for an owned document, for re-wrapping after a key rotation."""
+        with closing(self._db()) as db:
+            rows = db.execute('SELECT e.recipient_id, e.envelope FROM envelopes e JOIN documents d ON d.id=e.record_id '
+                              'WHERE d.id=? AND d.owner_id=? ORDER BY e.recipient_id', (identifier, owner)).fetchall()
+        return [dict(recipient_id=row['recipient_id'], envelope=json.loads(row['envelope'])) for row in rows]
+
+    def save_owner_envelope(self, identifier, owner, envelope):
+        """Replace only the owner's wrapped key. The manifest and ciphertext never change."""
+        with closing(self._db()) as db, db:
+            row = db.execute('SELECT client_info FROM documents WHERE id=? AND owner_id=?',
+                             (identifier, owner)).fetchone()
+            if row is None:
+                raise DocumentStorageError('Encrypted document unavailable.')
+            info = json.loads(row['client_info'])
+            info['envelope'] = envelope
+            db.execute('UPDATE documents SET client_info=? WHERE id=? AND owner_id=?',
+                       (json.dumps(info, sort_keys=True), identifier, owner))

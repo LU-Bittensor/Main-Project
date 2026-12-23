@@ -248,3 +248,28 @@ class HippiusDocumentStore(SupabaseDocumentStore):
         return self.catalog.table('document_key_envelopes', 'POST', params={'on_conflict': 'object_id,recipient_id'},
             headers={'Prefer': 'resolution=merge-duplicates,return=representation'},
             json={'object_id': rows[0]['storage_object_id'], 'owner_id': owner, 'recipient_id': recipient, 'envelope': envelope})
+
+    def _client_object(self, identifier, owner):
+        rows = self.request('GET', params={'id': 'eq.' + identifier, 'owner_id': 'eq.' + owner, 'select': 'storage_object_id'})
+        if not rows or not rows[0]['storage_object_id']:
+            raise DocumentStorageError('Encrypted document unavailable.')
+        objects = self.catalog.table('storage_objects', params={'id': 'eq.' + rows[0]['storage_object_id'],
+            'owner_id': 'eq.' + owner, 'status': 'eq.ready', 'select': 'id,client_info'})
+        if not objects or not objects[0].get('client_info'):
+            raise DocumentStorageError('Encrypted document unavailable.')
+        return objects[0]
+
+    def share_envelopes(self, identifier, owner):
+        """Every recipient envelope for an owned document, for re-wrapping after a key rotation."""
+        obj = self._client_object(identifier, owner)
+        return self.catalog.table('document_key_envelopes', params={'object_id': 'eq.' + obj['id'],
+            'owner_id': 'eq.' + owner, 'select': 'recipient_id,envelope', 'order': 'recipient_id.asc'})
+
+    def save_owner_envelope(self, identifier, owner, envelope):
+        """Replace only the owner's wrapped key. The manifest and ciphertext never change."""
+        obj = self._client_object(identifier, owner)
+        info = {'manifest': obj['client_info']['manifest'], 'envelope': envelope}
+        rows = self.catalog.table('storage_objects', 'PATCH', params={'id': 'eq.' + obj['id'], 'owner_id': 'eq.' + owner},
+                                  headers={'Prefer': 'return=representation'}, json={'client_info': info})
+        if not rows:
+            raise DocumentStorageError('Encrypted document unavailable.')

@@ -17,12 +17,20 @@ def decode(value, size):
     return raw
 
 
+def sender_key(manifest, envelope):
+    """The owner key that wrapped this envelope. V2 envelopes are made after a key rotation."""
+    return envelope['sender_public_key'] if 'version' in envelope else manifest['owner_public_key']
+
+
 def message(manifest, envelope):
     m = manifest
     core = ['medilink-document-v1', m['record_id'], m['owner_id'], m['owner_wallet'].lower(),
             m['owner_public_key'], m['mime'], m['size'], m['ciphertext_sha256'],
             envelope['recipient_id'], envelope['recipient_public_key']]
     context = json.dumps(core, separators=(',', ':'), ensure_ascii=False)
+    if 'version' in envelope:
+        return json.dumps(['medilink-document-envelope-v2', context, envelope['sender_public_key'], envelope['wrapped_key']],
+                          separators=(',', ':'), ensure_ascii=False)
     return json.dumps(['medilink-document-envelope-v1', context, envelope['wrapped_key']], separators=(',', ':'), ensure_ascii=False)
 
 
@@ -40,8 +48,12 @@ def validate_manifest(m, owner):
 
 
 def validate_envelope(m, e, recipient, public_key):
-    if not isinstance(e, dict) or set(e) != {'recipient_id','recipient_public_key','wrapped_key','signature'}:
+    fields = {'recipient_id','recipient_public_key','wrapped_key','signature'}
+    if not isinstance(e, dict) or set(e) not in (fields, fields | {'version', 'sender_public_key'}):
         raise ValueError('Invalid document key envelope')
+    if 'version' in e:
+        if type(e['version']) is not int or e['version'] != 2: raise ValueError('Invalid envelope version')
+        decode(e['sender_public_key'], 32)
     if e['recipient_id'] != recipient or e['recipient_public_key'] != public_key:
         raise ValueError('Encryption recipient mismatch')
     decode(e['recipient_public_key'], 32)

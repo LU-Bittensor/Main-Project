@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -17,7 +18,8 @@ import requests
 from eth_account import Account
 from eth_utils import is_address, to_checksum_address
 from flask import Flask, Response, g, jsonify, request
-from client_document_crypto import validate_upload, validate_envelope
+from client_document_crypto import sender_key, validate_upload, validate_envelope
+from vault_rotation import validate_rotations
 from documents import SupabaseDocumentStore, DemoDocumentStore, DocumentStorageError, MAX_DOCUMENT_BYTES, document_type
 from werkzeug.exceptions import HTTPException
 from epic_oauth import EpicOAuth, EpicOAuthError
@@ -183,6 +185,9 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 record_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
                 level TEXT NOT NULL CHECK(level IN ('preview','download')),
                 PRIMARY KEY(record_id, recipient_id));
+            CREATE TABLE IF NOT EXISTS vault_key_rotations (
+                user_id TEXT NOT NULL, wallet TEXT NOT NULL, sequence INTEGER NOT NULL,
+                rotation TEXT NOT NULL, PRIMARY KEY(user_id, wallet, sequence));
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, private_key BLOB NOT NULL,
@@ -856,6 +861,33 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         except EpicImportError as error:
             raise APIError(str(error), 503) from error
 
+    def key_rotations(user_id, wallet):
+        rows = db().execute("SELECT rotation FROM vault_key_rotations WHERE user_id=? AND wallet=? ORDER BY sequence",
+                            (user_id, wallet)).fetchall()
+        return [json.loads(row["rotation"]) for row in rows]
+
+    def accept_vault_key(wallet, x25519, rotations):
+        """Allow a key change for the same wallet only with that wallet's signed rotation history.
+
+        This stops a device that still holds a retired key from putting it back.
+        """
+        if rotations is None:
+            rotations = []
+        if rotations or x25519:
+            try:
+                keys = validate_rotations(rotations, g.uid, wallet, x25519)
+            except (ValueError, TypeError, KeyError):
+                raise APIError("Invalid vault key rotation history", 400) from None
+        row = db().execute("SELECT wallet, x25519_public_key_b64 FROM users WHERE id=?", (g.uid,)).fetchone()
+        stored = key_rotations(g.uid, wallet)
+        if not x25519:
+            return
+        current = row["x25519_public_key_b64"] if row and row["wallet"] == wallet else None
+        if rotations[:len(stored)] != stored or (current and current not in keys):
+            raise APIError("This vault key was replaced on another device. Sign out, then unlock your vault again.", 409)
+        db().executemany("INSERT INTO vault_key_rotations VALUES (?,?,?,?)",
+                         [(g.uid, wallet, item["sequence"], json.dumps(item)) for item in rotations[len(stored):]])
+
     @app.post("/api/enroll")
     def enroll_self():
         body = request.get_json(silent=True) or {}
@@ -891,7 +923,10 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         if taken:
             raise APIError("evmAddress already enrolled to another account", 409)
 
-        enroll(g.uid, g.name, wallet=wallet, x25519_public_key_b64=x25519)
+        with lock:
+            # Committed together with the new public key by enroll().
+            accept_vault_key(wallet, x25519, body.get("keyRotations"))
+            enroll(g.uid, g.name, wallet=wallet, x25519_public_key_b64=x25519)
         row = db().execute("SELECT * FROM users WHERE id=?", (g.uid,)).fetchone()
 
         funded = None
@@ -926,6 +961,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                     "name": row["name"],
                     "wallet": row["wallet"],
                     "x25519PublicKeyB64": user_public_x25519(row),
+                    "keyRotations": key_rotations(row["id"], row["wallet"]),
                 }
                 for row in rows
             ]
@@ -1109,6 +1145,57 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 raise APIError("Record not found or access denied", 403)
             return jsonify(document)
 
+    def require_current_sender(manifest, envelope):
+        """Never store a new envelope wrapped with a key its owner has retired."""
+        row = db().execute("SELECT x25519_public_key_b64 FROM users WHERE id=?", (g.uid,)).fetchone()
+        current = row["x25519_public_key_b64"] if row else None
+        if current and sender_key(manifest, envelope) != current:
+            raise APIError("This vault key was replaced on another device. Sign out, then unlock your vault again.", 409)
+
+    @app.route("/api/records/<record_id>/envelopes", methods=["GET", "POST"])
+    def document_envelopes(record_id):
+        """Owner-only: list wrapped keys, or replace them after a vault key rotation.
+
+        Never adds a recipient, changes who may open the file, or touches ciphertext.
+        """
+        with lock:
+            document = documents.get(record_id)
+            if document is None or document["owner_id"] != g.uid:
+                raise APIError("Record not found or access denied", 403)
+            if not document.get("client_encrypted"):
+                raise APIError("This document does not use client encryption", 409)
+            info = documents.encryption_info(record_id, g.uid, g.uid)
+            if not info:
+                raise APIError("Client encryption metadata unavailable", 409)
+            stored = documents.share_envelopes(record_id, g.uid)
+            if request.method == "GET":
+                return jsonify(manifest=info["manifest"], envelope=info["envelope"],
+                               shares=[row["envelope"] for row in stored])
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict) or set(body) != {"envelope", "shares"} or not isinstance(body["shares"], list):
+                raise APIError("Expected envelope and shares")
+            user = db().execute("SELECT * FROM users WHERE id=?", (g.uid,)).fetchone()
+            if not user or not user["x25519_public_key_b64"]:
+                raise APIError("Unlock and enroll your vault first", 409)
+            recipients = {row["recipient_id"]: row["envelope"]["recipient_public_key"] for row in stored}
+            try:
+                validate_envelope(info["manifest"], body["envelope"], g.uid, user["x25519_public_key_b64"])
+                submitted = [share["recipient_id"] for share in body["shares"]]
+                # Every share moves together, so none is left behind on the retired key.
+                if sorted(submitted) != sorted(recipients):
+                    raise APIError("The list of shares changed. Try again.", 409)
+                for share in body["shares"]:
+                    validate_envelope(info["manifest"], share, share["recipient_id"], recipients[share["recipient_id"]])
+            except (ValueError, TypeError, KeyError):
+                raise APIError("Invalid signed document key envelope") from None
+            for envelope in [body["envelope"], *body["shares"]]:
+                require_current_sender(info["manifest"], envelope)
+            for share in body["shares"]:
+                documents.save_envelope(record_id, g.uid, share["recipient_id"], share)
+            # Last on purpose: an updated owner envelope means every share is done.
+            documents.save_owner_envelope(record_id, g.uid, body["envelope"])
+            return jsonify(saved=True, shares=len(submitted))
+
     @app.route("/api/records/<record_id>/encryption", methods=["GET", "POST"])
     def document_encryption(record_id):
         with lock:
@@ -1141,6 +1228,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 validate_envelope(info['manifest'], body['envelope'], peer['id'], peer['x25519_public_key_b64'])
             except (ValueError, TypeError, KeyError):
                 raise APIError("Invalid signed document key envelope") from None
+            require_current_sender(info['manifest'], body['envelope'])
             documents.save_envelope(record_id, owner, peer['id'], body['envelope'])
             return jsonify(saved=True)
 
@@ -1309,10 +1397,10 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
         for token in expired:
             vault_local_tokens.pop(token, None)
 
-    def issue_local_vault_url(operation: str) -> str:
+    def issue_local_vault_url(operation: str, **conditions) -> str:
         purge_expired_vault_tokens()
         token = secrets.token_urlsafe(32)
-        vault_local_tokens[token] = {"uid": g.uid, "op": operation, "exp": time.time() + VAULT_PRESIGN_TTL_S}
+        vault_local_tokens[token] = {"uid": g.uid, "op": operation, "exp": time.time() + VAULT_PRESIGN_TTL_S, **conditions}
         return request.url_root.rstrip("/") + "/api/vault/local-object?token=" + token
 
     def vault_uses_hippius() -> bool:
@@ -1326,7 +1414,22 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
             return hippius_object_exists(HIPPIUS_BUCKET, vault_object_key(user_id))
         return ensure_local_vault_file(user_id) is not None
 
-    def issue_vault_url(operation: str) -> tuple[str, str]:
+    def stored_vault_sha256(user_id: str) -> str | None:
+        if vault_uses_hippius():
+            try:
+                body = hippius_get_object(HIPPIUS_BUCKET, vault_object_key(user_id))
+            except FileNotFoundError:
+                return None
+            except RuntimeError as exc:
+                raise APIError("Vault storage is unavailable. Nothing was changed.", 503) from exc
+        else:
+            path = ensure_local_vault_file(user_id)
+            if path is None:
+                return None
+            body = path.read_bytes()
+        return hashlib.sha256(body).hexdigest()
+
+    def issue_vault_url(operation: str, **conditions) -> tuple[str, str]:
         """Return (url, backend). Always same-origin API URL for browser PUT/GET."""
         backend = "hippius" if vault_uses_hippius() else "local"
         if backend == "hippius":
@@ -1334,7 +1437,7 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 ensure_hippius_bucket(HIPPIUS_BUCKET)
             except RuntimeError as exc:
                 raise APIError(f"Vault Hippius storage unavailable: {exc}", 503) from exc
-        return issue_local_vault_url(operation), backend
+        return issue_local_vault_url(operation, **conditions), backend
 
     @app.get("/api/vault/status")
     def vault_status():
@@ -1351,8 +1454,17 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
 
     @app.post("/api/vault/presign-put")
     def vault_presign_put():
+        # expected_sha256 is the hash of the vault being replaced, or null to create
+        # one. The upload is refused if another device saved a different vault first.
+        body = request.get_json(silent=True)
+        conditions = {}
+        if isinstance(body, dict) and "expected_sha256" in body:
+            expected = body["expected_sha256"]
+            if expected is not None and (not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected)):
+                raise APIError("Invalid expected_sha256")
+            conditions["expected_sha256"] = expected
         key = vault_object_key(g.uid)
-        url, backend = issue_vault_url("put")
+        url, backend = issue_vault_url("put", **conditions)
         return jsonify(
             url=url,
             method="PUT",
@@ -1388,15 +1500,22 @@ def create_app(*, dev=False, data_dir=None, master_key=None, chain=None):
                 raise APIError("Empty vault upload.", 400)
             if len(body) > VAULT_MAX_BYTES:
                 raise APIError("Vault blob too large.", 413)
-            if use_hippius:
-                try:
-                    ensure_hippius_bucket(HIPPIUS_BUCKET)
-                    hippius_put_object(HIPPIUS_BUCKET, key, body)
-                except RuntimeError as exc:
-                    raise APIError(f"Could not store vault on Hippius: {exc}", 503) from exc
-            else:
-                path.write_bytes(body)
-                path.chmod(0o600)
+            with lock:
+                if "expected_sha256" in meta and stored_vault_sha256(user_id) != meta["expected_sha256"]:
+                    vault_local_tokens.pop(token, None)
+                    raise APIError("Your vault was changed on another device. Sign out, unlock it again, then retry.", 409)
+                if use_hippius:
+                    try:
+                        ensure_hippius_bucket(HIPPIUS_BUCKET)
+                        hippius_put_object(HIPPIUS_BUCKET, key, body)
+                    except RuntimeError as exc:
+                        raise APIError(f"Could not store vault on Hippius: {exc}", 503) from exc
+                else:
+                    # Replace in one step: a crash mid-write must not destroy the only vault copy.
+                    partial = path.with_suffix(".tmp")
+                    partial.write_bytes(body)
+                    partial.chmod(0o600)
+                    partial.replace(path)
             vault_local_tokens.pop(token, None)
             return jsonify(ok=True, backend="hippius" if use_hippius else "local"), 200
         if meta["op"] != "get":
